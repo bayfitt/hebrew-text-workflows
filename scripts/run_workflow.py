@@ -27,7 +27,8 @@ def stage_command(config, config_directory, stage):
         'prepare': [python, script('prepare_records.py'), '--input', path('canonical_records'),
                     '--output', str(output / 'passages.jsonl'), '--max-source-chars', str(config.get('max_source_chars', 350))],
         'vocalize': [python, script('vocalize_batch.py'), '--input', str(output / 'passages.jsonl'),
-                     '--field', 'source_text', '--output', str(output / 'vocalized.jsonl'), '--cache', str(output / 'cache/nakdan')],
+                     '--field', 'source_text', '--output', str(output / 'vocalized.jsonl'), '--cache', str(output / 'cache/nakdan'),
+                     '--provider', 'unikud'],
         'readings': [python, script('apply_readings.py'), '--records', str(output / 'vocalized.jsonl'),
                      '--decisions', path('reading_decisions'), '--dictionary', path('dictionary'),
                      '--output', str(output / 'readings.jsonl')],
@@ -39,6 +40,13 @@ def stage_command(config, config_directory, stage):
                      '--decisions', path('english_name_decisions'), '--output', str(output / 'english-reviewed.jsonl'),
                      '--archive', str(output / 'english-overrides-archive.json')],
     }
+    if stage == 'vocalize':
+        command = commands['vocalize']
+        if config.get('unikud_model'):
+            command.extend(['--unikud-model', path('unikud_model')])
+        if 'unikud_threads' in config:
+            command.extend(['--unikud-threads', str(config['unikud_threads'])])
+        return command
     if stage in ['local-ocr', 'google-ocr']:
         command = [python, script('ocr_pdf.py' if stage == 'local-ocr' else 'google_vision_ocr.py'),
                    '--pdf', path('input_pdf'), '--pages', pdf.get('pages', 'all'),

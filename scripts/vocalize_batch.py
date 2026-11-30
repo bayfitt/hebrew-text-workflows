@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Cached, source-preserving draft niqqud through Dicta's rabbinic Nakdan.
+"""Source-preserving draft niqqud with offline UNIKUD by default.
 
 No generated fallback vowels, abbreviation expansion, spelling correction, or
 translation occurs here. Every output still requires contextual proofreading.
-The public endpoint and request shape come from NakdanPro's current client:
+For an explicitly selected legacy Dicta pass, the endpoint comes from NakdanPro's client:
 https://nakdanpro.dicta.org.il/js/app.a9570778.js (accessed 2026-11-15).
 """
 from __future__ import annotations
@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 import gzip
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -391,12 +392,110 @@ def write_records(path: Path, records: list[dict]) -> None:
     temporary.replace(path)
 
 
+
+def unikud_record(record: dict, source: str, client, genre: str, limit: int) -> dict:
+    """Point this exact record; never reinterpret protected reviewed text."""
+    from unikud_local import MODEL_ID
+    fingerprint = digest(source)
+    previous = record.get('niqqud_context_review')
+    if previous is not None:
+        value = record.get('vocalized_text')
+        if not isinstance(previous, dict) or record.get('source_sha256') != fingerprint or not isinstance(value, str):
+            raise ValueError('Stale or unbound contextual review; refusing to replace it.')
+        reading = record.get('transliteration_input', value)
+        if (strip_marks(value) != strip_marks(source) or not isinstance(reading, str)
+                or previous.get('reviewed_sha256') not in {digest(value), digest(reading)}
+                or any(not actual['marks'].startswith(original['marks'])
+                       for original, actual in zip(letter_units(source)[1], letter_units(value)[1], strict=True))):
+            raise ValueError('Contextual review digest, source characters, or source marks do not match.')
+        return {**record, 'source_text': source, 'vocalization_reuse': 'exact_context_review_retained'}
+
+    flags = []
+    result = []
+    added = 0
+    for start, part in split_source(source, limit):
+        pred = client.predict(strip_marks(part)) if HEBREW_RE.search(part) else strip_marks(part)
+        if strip_marks(pred) != strip_marks(part):
+            raise ValueError('UNIKUD changes source characters; refusing the prediction.')
+        # Use the existing compatible-mark overlay, but not legacy Dicta
+        # pronunciation heuristics or metadata. Keep literal pipe separators.
+        # Segment by unchanged base characters so no token crosses a boundary.
+        _, choices = letter_units(pred)
+        for token in re.finditer(r'\s+|\S+', part):
+            original = token[0]
+            before = len(strip_marks(part[:token.start()]))
+            length = len(strip_marks(original))
+            predicted = ''.join(x['char']+x['marks'] for x in choices[before:before+length])
+            if not HEBREW_RE.search(original):
+                result.append(original)
+                continue
+            # The legacy function interprets pipe as provider metadata. Run it
+            # only on pipes-free slices, keeping literal source pipes intact.
+            if '|' in original:
+                value, tf, count = original, [{'code':'literal_separator_needs_review','offset':0,'blocking':True}], 0
+            else:
+                value, tf, count = overlay_marks(original, predicted)
+            if not any(c in VOWELS for c in value):
+                tf.append({'code':'word_without_vowels','offset':0,'blocking':True})
+            added += count
+            flags.extend({**f,'offset':f['offset']+start+token.start()} for f in tf)
+            result.append(value)
+    value = ''.join(result)
+    if strip_marks(value) != strip_marks(source) or any(
+        not actual['marks'].startswith(original['marks'])
+        for original, actual in zip(letter_units(source)[1], letter_units(value)[1], strict=True)
+    ):
+        raise ValueError('Result does not preserve source characters and original marks.')
+    context_flags = extract_span([{'start':0,'end':len(source),'source':source,'output':source,
+                                   'flags':[],'added':0}],0,len(source),source)['flags']
+    flags.extend(context_flags)
+    language = str(record.get('vocalization_language', record.get('language', ''))).lower()
+    if language in {'arc','aramaic','syc','jpa','jba','he-arc','mixed'}:
+        flags.append({'code':'aramaic_context_review_required','offset':0,'blocking':True})
+    return {**record, 'source_text': source, 'source_sha256': fingerprint, 'vocalized_text': value,
+            'transliteration_input': value, 'phonetic_normalization': [],
+            'phonetic_normalization_rule': 'none-source-preserving-v1',
+            'phonetic_normalization_status': 'draft', 'vocalization_status':
+            'needs_attention' if any(f['blocking'] for f in flags) else 'draft',
+            'needs_proofreading': True, 'proofreading_status': 'pending',
+            'vocalization_flags': flags, 'vocalization_provenance':'offline_unikud_draft',
+            'vocalization_engine': MODEL_ID, 'vocalization_genre': genre,
+            'input_marks_preserved': True,'consonants_preserved': True,
+            'added_marks_count':added,'vocalization_request_keys':[]}
+
+
+def local_main(args, records) -> int:
+    from unikud_local import MAX_INPUT, UnikudLocal
+    client = UnikudLocal(Path(args.unikud_model), args.unikud_threads)
+    outputs = []
+    for record in records:
+        source = record[args.field]
+        try:
+            value = unikud_record(record, source, client, args.genre, min(args.batch_chars, MAX_INPUT))
+        except (OSError, ImportError, ValueError, RuntimeError) as error:
+            # Do not overwrite a prior reviewed record or silently call a
+            # service. Refuse the run & leave its result path untouched.
+            print(f'UNIKUD pass stopped: {type(error).__name__}: {error}', file=sys.stderr)
+            return 1
+        outputs.append(value)
+    write_records(args.output, outputs)
+    summary = {'records':len(outputs),'provider':'unikud','local_calls':client.calls,'service_calls':0,
+               'statuses':dict(Counter(r.get('vocalization_status','retained') for r in outputs)),
+               'review_status':'machine drafts require contextual proofreading'}
+    args.output.with_suffix(args.output.suffix+'.summary.json').write_text(json.dumps(summary,ensure_ascii=False,indent=2)+'\n')
+    print(json.dumps(summary,ensure_ascii=False),file=sys.stderr)
+    return 0
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--input', required=True, type=Path)
     parser.add_argument('--output', required=True, type=Path)
     parser.add_argument('--field', default='text')
     parser.add_argument('--cache', default=str(ROOT / 'work/transliteration/cache/nakdan'))
+    parser.add_argument('--provider', choices=['unikud','dicta'], default='unikud')
+    parser.add_argument('--unikud-model', default=os.environ.get('UNIKUD_MODEL_DIR', str(Path.home()/'.cache/unikud/model')))
+    parser.add_argument('--unikud-threads', type=int, default=1)
     parser.add_argument('--endpoint', default=ENDPOINT)
     parser.add_argument('--genre', default='rabbinic', choices=['rabbinic', 'modern', 'medievalpoetry'])
     parser.add_argument('--batch-chars', default=4500, type=int)
@@ -421,6 +520,10 @@ def main(argv=None) -> int:
         seen.add(str(identity))
         if not isinstance(record.get(args.field), str):
             parser.error(f'{identity}: missing string field {args.field!r}')
+    if args.unikud_threads < 0:
+        parser.error('--unikud-threads cannot be negative (0 uses runtime defaults).')
+    if args.provider == 'unikud':
+        return local_main(args, records)
     client = NakdanClient(args)
     outputs = [{**record, 'source_text': record[args.field], 'vocalized_text': '',
                 'transliteration_input': '', 'phonetic_normalization': [],

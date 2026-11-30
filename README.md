@@ -50,7 +50,20 @@ python3 scripts/vocalize_batch.py --input work/passages.jsonl --field source_tex
 
 Passage preparation splits long records at whitespace while preserving exact source spans and stable parent linkage. Its default limit is 350 source characters. Choose a smaller limit when print preview shows long translated rows. Perform passage preparation before reviewing occurrence offsets.
 
-The vocalizer retains original characters and existing marks, adds compatible draft niqqud and records source-preserving phonetic metadata. Its optional live rabbinic service is Dicta NakdanPro. Provider failures retain flagged source text and support a cached retry. [Dicta tools](https://dicta.org.il/tools)
+The default vowel pass is **offline UNIKUD**, on CPU. The model runs on an unpointed analysis copy; the workflow keeps consonants, whitespace, punctuation, and all original combining marks in the output. It refuses letter deletion, retains source-bound contextual review, and leaves the deterministic transliterator unchanged. Vocabulary, Aramaic and editorial readings still need contextual review. Add `language: "arc"` (or `vocalization_language`) to Aramaic records to flag them explicitly. UNIKUD does not supply cantillation or distinguish every historical vowel (including qamats qatan or holam haser); already present source marks stay.
+
+Set up an isolated Python 3.11+ environment once. The model download is about 529 MB. After download, no text or other data is sent to a service.
+
+```bash
+python3 -m venv .venv-unikud
+. .venv-unikud/bin/activate
+pip install --index-url https://download.pytorch.org/whl/cpu 'torch==2.9.1+cpu'
+pip install 'transformers==4.57.3'
+pip install --no-deps 'unikud==0.1.0'
+python3 scripts/fetch_unikud.py
+```
+
+A custom pinned model directory can be selected via `UNIKUD_MODEL_DIR`, `--unikud-model`, or a project-relative `unikud_model` config field. `--unikud-threads 0` uses the runtime default; the workflow defaults to one CPU thread. The older network-based Dicta path is available only when explicitly selected with `--provider dicta`, never as a fallback. [UNIKUD source](https://github.com/morrisalp/unikud)
 
 ## Review spoken forms
 
